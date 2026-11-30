@@ -235,6 +235,20 @@ def despike_ts_xr(dat, dat_thresh, dims, days_thresh=60, z_thresh=3.5, mask_outl
 
 
 def adapt_smooth(ts, dates, despike=True, dat_thresh=None, days_thresh=45):
+    """Despike, then Savitzky-Golay smooth a gap-filled series, windows set by its density.
+
+    ``ts`` is a regular (typically daily) series with NaN on days without a clear
+    observation. ``dat_thresh=None`` sets the despike threshold to 10% of the series'
+    range over its valid values.
+
+    Before 2026-11-30 that range was ``np.ptp(ts)``, which is NaN whenever ``ts`` holds
+    a NaN -- i.e. always, for a gap-filled series -- so every spike comparison was
+    False and despiking silently never ran (0 of 8,231 observations removed on 255 TB
+    plot-years). It is now ``nanmax - nanmin``. Callers who smoothed with the old
+    function got the no-despike result; to reproduce it, pass ``despike=False``.
+    Notebook copies of this function in other repos (FFAR, TB, CSU, CPER) carry the
+    same ``np.ptp`` line and are not changed by this fix.
+    """
     ct_valid = sum(~np.isnan(ts))
     ct_total = len(ts)
     avg_gap = ct_total/ct_valid
@@ -243,7 +257,7 @@ def adapt_smooth(ts, dates, despike=True, dat_thresh=None, days_thresh=45):
             despike = False
         if despike:
             if dat_thresh is None:
-                _dat_thresh = np.ptp(ts) * 0.10
+                _dat_thresh = (np.nanmax(ts) - np.nanmin(ts)) * 0.10
             else:
                 _dat_thresh = dat_thresh
             ts_ds = despike_ts(ts, dat_thresh=_dat_thresh, days_thresh=days_thresh)
