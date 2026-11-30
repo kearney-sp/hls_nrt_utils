@@ -429,7 +429,33 @@ def setup_netrc(creds, aws=False):
     return ''
 
     
-def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg=32613, bands=needed_bands):
+#: Accepted values of ``xy_coords`` (passed through to ``stackstac.stack``).
+XY_COORDS = ('topleft', 'center')
+
+
+def _check_center_labels(hls_stack, grid_transform):
+    """Raise unless ``hls_stack``'s x/y labels are pixel centres of ``grid_transform``'s grid.
+
+    This is the arithmetic ``rio.transform()`` does: it takes ``x[0] - res/2`` as the
+    left edge, so the labels must sit at ``edge + res/2`` (mod ``res``) for any
+    transform derived from them -- ``shp2mask``, ``rio.to_raster``, ``reproject_match``
+    -- to land on the data. Checked modulo the resolution so it holds for any extent,
+    including an S30/L30 concat whose two grids differ in extent but share the lattice.
+    """
+    res_x, res_y = grid_transform.a, grid_transform.e
+    for dim, origin, res in (('x', grid_transform.c, res_x), ('y', grid_transform.f, res_y)):
+        off = np.mod(hls_stack[dim].values - (origin + res / 2), abs(res))
+        ok = np.isclose(off, 0, atol=1e-6) | np.isclose(off, abs(res), atol=1e-6)
+        if not ok.all():
+            raise RuntimeError(
+                f"xy_coords='center' but the {dim} labels are not pixel centres of the stackstac "
+                f"grid (first label {hls_stack[dim].values[0]}, grid origin {origin}, res {res}). "
+                "The stackstac coordinate convention has drifted; rio.transform() on this stack "
+                "would be off by a fraction of a pixel.")
+
+
+def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg=32613, bands=needed_bands,
+             xy_coords='topleft'):
     """
     Build an xarray.DataSet from a list of urls for individual HLS images using stackstac.
     
@@ -461,7 +487,27 @@ def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg
         Reproject into this coordinate reference system, as given by an EPSG code. If None, uses whatever 
         CRS is set on all the items. In this case, all Items/Assets must have the proj:epsg field, 
         and it must be the same value for all of them. (default is for UTM Zone 13)
-    
+
+    xy_coords: {'topleft', 'center'}, optional (passed to stackstac.stack)
+        What the ``x``/``y`` coordinate labels mark on each 30 m pixel.
+
+        ``'topleft'`` (default) labels each pixel by its top-left corner -- stackstac's own
+        default, and what this function has always returned. rioxarray reads labels as
+        pixel **centres**, so ``.rio.transform()`` on such a stack is half a pixel (15 m W,
+        15 m N) off the data. Anything that rasterizes or georeferences through it is shifted:
+        ``masks.shp2mask(transform=ds.rio.transform())`` selects pixels whose centres are
+        within the buffer of point + (15 m E, 15 m S), and ``rio.to_raster`` /
+        ``rio.reproject_match`` place the data 15 m W and 15 m N of the ground. It stays the
+        default because py_hls_nrt's native zarr stores are corner-labelled on disk and are
+        appended to and healed through this function; mixing conventions in one store gives
+        0-pixel or double-size arrays.
+
+        ``'center'`` labels each pixel by its centre, so ``.rio.transform()`` is the true
+        grid. **Use it for any plot-footprint extraction** (``shp2mask``) or any output written
+        through rioxarray. The returned stack is checked to be centre-labelled (raises
+        ``RuntimeError`` if the convention ever drifts). Pixel values are identical in both
+        modes; only the labels differ (centre = corner + (15, -15) m).
+
     Returns
     -------
     xarray.Dataset
@@ -470,12 +516,18 @@ def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg
         without touching any data. By default, datset is chunked on the 'time' dimension.
     
     """
+    if xy_coords not in XY_COORDS:
+        raise ValueError(f"xy_coords must be one of {XY_COORDS}, got {xy_coords!r}")
+    # stackstac's grid transform (true pixel edges), kept before to_dataset() drops the attrs
+    grid_transform = None
     try:
         # create the initial xarray.DataArray
         s30_stack = stackstac.stack(stac_dict['S30'], epsg=proj_epsg, resolution=30,
                                     assets=[i for i in lut['HLSS30'] if lut['HLSS30'][i] in bands],
-                                    bounds=bbox, 
-                                    chunksize=stack_chunks)
+                                    bounds=bbox,
+                                    chunksize=stack_chunks,
+                                    xy_coords=xy_coords)
+        grid_transform = s30_stack.attrs.get('transform')
         # rename the bands using the look-up table dictionary
         s30_stack['band'] = [lut['HLSS30'][b] for b in s30_stack['band'].values]
         # get the datetime from the timestamp
@@ -495,7 +547,9 @@ def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg
         l30_stack = stackstac.stack(stac_dict['L30'], epsg=proj_epsg, resolution=30, 
                                     assets=[i for i in lut['HLSL30'] if lut['HLSL30'][i] in needed_bands],
                                     bounds=bbox,
-                                    chunksize=stack_chunks)
+                                    chunksize=stack_chunks,
+                                    xy_coords=xy_coords)
+        grid_transform = grid_transform or l30_stack.attrs.get('transform')
         # rename the bands using the look-up table dictionary
         l30_stack['band'] = [lut['HLSL30'][b] for b in l30_stack['band'].values]
         # get the datetime from the timestamp
@@ -521,11 +575,23 @@ def build_xr(stac_dict, lut=lut, bbox=None, stack_chunks=(3660, 3660), proj_epsg
     else:
         # notify that no L30 or S30 data were found
         print('No data found for date range')
+    if xy_coords == 'center':
+        if grid_transform is None:
+            raise RuntimeError("xy_coords='center' but stackstac returned no 'transform' attr to "
+                               "check the labels against")
+        _check_center_labels(hls_stack, grid_transform)
     return hls_stack.chunk({'time': 1, 'y': -1, 'x': -1})
-    
+
 
 def get_hls(hls_data={}, bbox=[517617.2187, 4514729.5, 527253.4091, 4524372.5], transform_bbox=True,
-            lut=lut, lim=100, aws=False, stack_chunks=(3660, 3660), proj_epsg=32613, bands=needed_bands, debug=False):   
+            lut=lut, lim=100, aws=False, stack_chunks=(3660, 3660), proj_epsg=32613, bands=needed_bands, debug=False,
+            xy_coords='topleft'):
+    """Query LPCLOUD for HLS L30/S30 over ``bbox`` and return the lazy stack from :func:`build_xr`.
+
+    ``xy_coords`` is passed straight through: keep the ``'topleft'`` default for
+    py_hls_nrt's native stores, and pass ``'center'`` for plot-footprint extraction or
+    anything written through rioxarray. See :func:`build_xr` for why.
+    """
     # run functions
     transformer = Transformer.from_crs('epsg:' + str(proj_epsg), 'epsg:4326')
     if transform_bbox:
@@ -534,7 +600,7 @@ def get_hls(hls_data={}, bbox=[517617.2187, 4514729.5, 527253.4091, 4524372.5], 
     else:
         bbox_latlon = bbox
     catalog = HLS_CMR_STAC(hls_data, bbox_latlon, lim, aws, debug)
-    da  = build_xr(catalog, lut, bbox, stack_chunks, proj_epsg, bands)
+    da  = build_xr(catalog, lut, bbox, stack_chunks, proj_epsg, bands, xy_coords=xy_coords)
     return da
 
 

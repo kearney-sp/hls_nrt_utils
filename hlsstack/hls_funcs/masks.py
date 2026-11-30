@@ -245,6 +245,16 @@ def bolton_mask_xr(ds, time_dim='time'):
 
 
 def shp2mask(shp, xr_object, transform, outshape, fill=0, dtype='int16', **kwargs):
+    """Rasterize ``shp`` (``[(geometry, value), ...]``) onto ``xr_object``'s grid.
+
+    ``transform`` must describe the true pixel edges of ``xr_object``. Passing
+    ``xr_object.rio.transform()`` is only right when the stack's x/y labels are pixel
+    centres, i.e. it came from ``fetch.get_hls``/``build_xr`` with ``xy_coords='center'``.
+    With the ``'topleft'`` default, ``rio.transform()`` is half a pixel off and the mask
+    selects pixels within the buffer of point + (15 m E, 15 m S) instead of the point.
+    Membership is rasterio's default (pixel centre inside the polygon) unless
+    ``all_touched=True`` is passed through ``kwargs``.
+    """
     raster = features.rasterize(shp, fill=fill, transform=transform,
                                 out_shape=outshape, dtype=dtype, **kwargs)
     return xr.DataArray(raster,
