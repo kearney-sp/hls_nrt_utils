@@ -12,6 +12,7 @@ from pkg_resources import resource_filename
 from hlsstack.hls_funcs.bands import *
 from hlsstack.hls_funcs.indices import *
 from hlsstack.hls_funcs import mmodel as _mm
+from hlsstack.hls_funcs.pheno import CP_FEATURES, pheno_fq_metrics
 from pysptools.abundance_maps import amaps
 import scipy.stats as st
 from sklearn.cross_decomposition import PLSRegression
@@ -781,85 +782,9 @@ def pred_cp(dat, model):
             f"Re-chunk with dat.chunk({{'time': -1}}) before calling pred_cp()."
         )
         
-    feature_cols = ['NDVI', 'NDVI_d30', 'iNDVI', 't_SOS', 'iNDVI_dry']
-    
-    def running_mean(x, N):
-        cumsum = np.nancumsum(np.insert(x, 0, 0))
-        return (cumsum[N:] - cumsum[:-N]) / float(N)
-
-    def pheno_fq_metrics_vectorized(ndvi_ts_mean):
-        b = len(ndvi_ts_mean)
-
-        if (np.sum(np.isnan(ndvi_ts_mean)) >= b * 0.5) or (np.sum(~np.isnan(ndvi_ts_mean[10:75])) == 0):
-            return None
-
-        try:
-            ndvi_thresh1 = np.nanpercentile(ndvi_ts_mean[91:201], 40.0)
-            date_thresh1 = next(x for x in np.where(ndvi_ts_mean > ndvi_thresh1)[0] if x > 30)
-
-            dndvi_ts_mean = np.ones(b) * np.nan
-            dndvi_ts_mean[25:] = running_mean(np.diff(ndvi_ts_mean), 25)
-
-            mask = dndvi_ts_mean[:date_thresh1] > 0
-            dndvi_thresh2 = np.nanpercentile(dndvi_ts_mean[:date_thresh1][mask], 35.0)
-            sos = np.where(dndvi_ts_mean[:date_thresh1] < dndvi_thresh2)[0][-1]
-            ndvi_base = np.nanmean(ndvi_ts_mean[10:75])
-
-            # IGR: vectorized cumulative sum over rolling 30-day window
-            ndvi_d1 = np.diff(ndvi_ts_mean, prepend=ndvi_ts_mean[0])
-            # Use stride tricks for rolling sum instead of loop
-            d1_cumsum = np.nancumsum(ndvi_d1)
-            d1_cumsum_padded = np.concatenate([[0] * 30, d1_cumsum])
-            ndvi_d1_cum30 = d1_cumsum_padded[30:] - d1_cumsum_padded[:b]
-            ndvi_d1_cum30[np.isnan(ndvi_d1)] = np.nan
-
-            # Vectorized integrated NDVI (replaces Python loop)
-            ts_tmp = ndvi_ts_mean - ndvi_base
-            ts_tmp_cumsum = np.nancumsum(ts_tmp)
-            ndvi_int_ts = np.zeros(b)
-            ndvi_int_ts[sos:] = ts_tmp_cumsum[sos:] - ts_tmp_cumsum[sos] + ts_tmp[sos]
-            ndvi_int_ts[:sos] = 0.0
-
-            # Rate of change
-            ndvi_rate_ts = np.zeros(b)
-            denom = np.arange(b) - sos + 1
-            ndvi_rate_ts[sos:] = ndvi_int_ts[sos:] / denom[sos:]
-
-            # Vectorized dry biomass (replaces Python loop)
-            ndvi_max_running = np.maximum.accumulate(
-                np.where(np.isnan(ndvi_ts_mean), -np.inf, ndvi_ts_mean)
-            )
-            ndvi_max_running[:sos] = np.nan
-
-            decline = ndvi_d1 < 0
-            ndvi_dry_ts = np.zeros(b)
-            valid = decline & (ndvi_max_running > 0) & (np.arange(b) >= sos)
-            ndvi_dry_ts[valid] = (
-                -ndvi_d1[valid] / ndvi_max_running[valid]
-            ) * ndvi_int_ts[valid]
-
-            ndvi_int_dry_ts = np.nancumsum(ndvi_dry_ts)
-            ndvi_int_dry_ts[:sos] = 0.0
-
-            ndvi_int_dry_pct_ts = np.zeros(b)
-            nonzero = ndvi_int_ts != 0
-            ndvi_int_dry_pct_ts[nonzero] = ndvi_int_dry_ts[nonzero] / ndvi_int_ts[nonzero]
-
-            t_sos = np.arange(b) - sos
-
-            return {
-                'NDVI': ndvi_ts_mean,
-                'NDVI_d30': ndvi_d1_cum30,
-                'iNDVI': ndvi_int_ts,
-                'iNDVI_dry': ndvi_int_dry_ts,
-                'NDVI_rate': ndvi_rate_ts,
-                'iNDVI_dry_pct': ndvi_int_dry_pct_ts,
-                'SOS_doy': sos,
-                't_SOS': t_sos,
-            }
-
-        except Exception:
-            return None
+    # The phenology metrics live in hlsstack.hls_funcs.pheno (moved out of this
+    # function so a training pipeline can import exactly what is computed here).
+    feature_cols = list(CP_FEATURES)
 
     def pred_func_block(block):
         time_ax = block.dims.index('time')
@@ -869,7 +794,7 @@ def pred_cp(dat, model):
         out = np.full_like(pixels, np.nan, dtype='float32')
     
         # compute pheno metrics for all pixels first
-        pheno_list = [pheno_fq_metrics_vectorized(px) if not np.all(np.isnan(px)) else None 
+        pheno_list = [pheno_fq_metrics(px) if not np.all(np.isnan(px)) else None 
                       for px in pixels]
     
         # collect valid indices and build batch feature matrix

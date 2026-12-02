@@ -50,12 +50,15 @@ hls_funcs/mmodel.py   (leaf: numpy + joblib only; vendored mmodel_sel weight ker
                        pred_bm_mmodel / pred_bm_mmodel_se)
 hls_funcs/fetch.py    (leaf: STAC query + lazy stackstac build; no internal deps)
 hls_funcs/smooth.py, smooth_new.py   (leaf: temporal smoothing; no internal deps)
+hls_funcs/pheno.py    (leaf: numpy only; pheno_fq_metrics = the NDVI phenology features
+                       pred_cp predicts CP from, importable by training pipelines)
 models/load.py        (leaf: model_dict registry + load_model())
 utils/convert.py      (leaf: KMZ/shapefile conversion)
 objects/charts.py     (leaf: static ECharts dicts; fully decoupled, no imports of/from anything else)
 
 hls_funcs/predict.py  --> hls_funcs.bands, hls_funcs.indices   (top-level `import *`, for func_dict)
                       --> hls_funcs.mmodel                      (top-level, for pred_bm_mmodel)
+                      --> hls_funcs.pheno                       (top-level, for pred_cp)
                       --> rioxarray                             (top-level, .rio accessor for pred_bm_mmodel)
                       --> models.load.load_model                (deferred import, pred_cp_old only)
 
@@ -77,6 +80,9 @@ Practical rule when adding code: `bands.py`/`indices.py` must stay leaves (no im
 - **Pixel-label convention (`xy_coords`)**: `fetch.build_xr`/`get_hls` default to `xy_coords='topleft'` (stackstac labels pixels by their top-left corner), but rioxarray reads labels as centres — so `.rio.transform()` on a default stack is 15 m W / 15 m N of the data, and `shp2mask(transform=ds.rio.transform())` selects the pixels around point + (15 m E, 15 m S). Plot-footprint extraction and anything written through rioxarray must pass `xy_coords='center'` (the stack is then checked to be centre-labelled). The default stays `'topleft'` on purpose: py_hls_nrt's native zarr stores are corner-labelled on disk and are appended/healed through `get_hls`/`build_xr`; mixing conventions in one store silently gives 0-pixel or double-size arrays. Don't flip the default until py_hls_nrt passes `'topleft'` explicitly at every call site.
 - **fiona/geopandas** (`utils/convert.py`): must explicitly enable `fiona.drvsupport.supported_drivers['LIBKML'/'libkml'] = 'rw'` before reading `.kml`/`.kmz` — the driver is off by default.
 - **`smooth.adapt_smooth` despike** (fixed 2026-11-30): its default threshold was `np.ptp(ts) * 0.10`, NaN on any gap-filled series, so it never despiked; now `nanmax - nanmin`. `despike=False` reproduces the old output. Notebook copies in FFAR/TB/CSU/CPER repos still have the old line; py_hls_nrt does not use `adapt_smooth`.
+- **`pheno.pheno_fq_metrics`** (moved out of `pred_cp` 2026-12-02, unchanged): the CP model's NDVI phenology
+  features. Training code (e.g. forage_quality stage B3) imports it so training and `pred_cp` compute identical
+  features; change it only knowing that both move together. `pred_cp` output was checked bit-identical after the move.
 - HLS nodata sentinel is `-9999`; every band/index function masks with `.where(band != -9999)` before deriving anything — keep this convention, don't introduce a different sentinel.
 - `predict.pred_cp` requires `time` as a single chunk (`dat.chunk({'time': -1})`); it raises `ValueError` otherwise. Every other prediction path (`pred_bm`, `pred_cov`, `pred_bm_se`) tolerates `time: 1`.
 - Model-loading convention: current code (`pred_bm`, `pred_cov`, `pred_cp`) takes an already-loaded `model` object as a parameter and closure-captures it into `apply_ufunc`/`map_blocks`. Only the legacy `pred_cp_old` reloads the model per-call via a deferred `models.load.load_model` import (worked around historical cross-process deserialization errors) — don't copy that pattern into new code; load once and pass the model in.
